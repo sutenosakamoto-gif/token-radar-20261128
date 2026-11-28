@@ -1,5 +1,9 @@
 # Token Launch Radar — radar-2
 
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/sutenosakamoto-gif/token-radar-20261128/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/sutenosakamoto-gif/token-radar-20261128/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
 Entry for make.fun's `token-radar-01` bounty ("Build the best token launch radar").
 A Node 22 TypeScript program that reads the sealed DefiLlama snapshot and writes a
 ranked board of pre-token protocols, a static dashboard, three screenshots and a dossier.
