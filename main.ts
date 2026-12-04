@@ -1,4 +1,4 @@
-// Token Radar, radar-2: a program that reads the sealed snapshot and writes the ranked
+// Token Radar, radar-3: a program that reads the sealed snapshot and writes the ranked
 // board, the dashboard's data, the dashboard and its screenshots, and the dossier.
 //
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
@@ -90,7 +90,7 @@ const top = board.slice(0, 3).map((r) => `#${r.rank} ${r.slug} $${r.implied_valu
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
     `token radar: value fit log10(mcap) = ${radar.value_fit.intercept} + ${radar.value_fit.slope} x log10(tvl) on ${radar.value_fit.peers} peers; leave-one-out x${radar.value_fit.loo_x}, walk-forward x${radar.value_fit.walkforward_x}, flat baseline x${radar.value_fit.flat_x}\n` +
-    `token radar: odds fit Brier 5-fold ${radar.odds_fit.cv_brier}, walk-forward ${radar.odds_fit.walkforward_brier}, base rate ${radar.odds_fit.base_brier}\n` +
+    `token radar: odds fit on ${radar.odds_fit.train_rows} rows (${radar.odds_fit.excluded_rows} symbol-only excluded): Brier 5-fold ${radar.odds_fit.cv_brier} (skill ${radar.odds_fit.cv_bss}), walk-forward ${radar.odds_fit.walkforward_brier} (skill ${radar.odds_fit.walkforward_bss}), base rate ${radar.odds_fit.base_brier}; ${radar.counts.parent_flagged} parent-flagged set aside\n` +
     `token radar: top rows: ${top}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

@@ -1,4 +1,4 @@
-// Token Radar's model, radar-2: fitted from the snapshot's own peer record.
+// Token Radar's model, radar-3: fitted from the snapshot's own peer record.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling)
 // and adds pre-token protocols below the watchlist floor: the early rows the radar
@@ -12,20 +12,43 @@
 //     the token-bearing peers that record a market cap and are not exchanges.
 //     Growth, age, chain count and category were tested and dropped: none of them
 //     improved both the leave-one-out error and the walk-forward error, so the
-//     fitted value is a power law in TVL alone. The walk-forward test trains on the
-//     earliest 60% of peers by listing date and tests on the rest.
-//   launch odds: a logistic fit of "records a token" over all 758 protocols, on
-//     age in years, log10(chain count) and a dummy per category with at least 20
-//     protocols. TVL was tested and dropped (it worsened the walk-forward Brier
-//     score); growth was tested and dropped (both tests moved by under half a
-//     percent, with a sign that has no reading). Validated by 5-fold cross-validated
-//     Brier score and a walk-forward Brier score against the base-rate Brier.
+//     fitted value is a power law in TVL alone. A TVL quadratic term, a one-bit
+//     pass-through-asset dummy and a train-side-only dust exclusion were tested
+//     the same way in radar-3 and also dropped (each failed at least one of the
+//     four held-out numbers: LOO and walk-forward, RMSE and median absolute
+//     error). The walk-forward test trains on the earliest 60% of dated peers
+//     by listing date and tests on the rest.
+//   launch odds: a logistic fit of "records a token with a CoinGecko id" on
+//     age in years, log10(chain count) and a dummy per category with at least
+//     4% of the training rows. The training rows are the 500 protocols that
+//     settle the question: the 158 that record a token and the 342 that record
+//     no token at all. The 258 protocols that carry a symbol but no CoinGecko
+//     id and no market cap are neither: radar-2 trained them as no-token rows,
+//     which contradicted this file's own isPreToken definition, so radar-3
+//     excludes them from the fit entirely. On these clean labels TVL (raw and
+//     category-relative), an age-squared term and a multi-chain flag were each
+//     re-tested and dropped: none improved both held-out Brier skill scores.
+//     Validation is leak-free: in every cross-validation fold and in the
+//     walk-forward window, the category dummy set is defined from that fold's
+//     or window's training rows only, at the same 4% threshold. (An earlier
+//     design defined the dummies on all rows; measured on the rejected
+//     symbol-relabel variant, that alone inflated the walk-forward skill
+//     score from 3.3% to 7.3%.)
 //
 //   expected value = fitted value x fitted odds, and that is the ranking key.
 //   P25-P75 is the expected value times the fitted value residuals' 25th and 75th
 //   percentiles, so the range is the peer dispersion itself.
 //
-// No protocol name is ever special-cased: the same functions score every row.
+// One more class is kept apart from the ranking: pre-token protocols whose slug
+// stem matches the stem of a symbol-bearing protocol are flagged as likely
+// sub-protocols of a project whose token already exists (see parentFlagged);
+// they are shown as their own class, not ranked, unless the watchlist carries
+// them, in which case the gate's coverage rule keeps them on the board with
+// the flag shown.
+//
+// No protocol name is ever special-cased in scoring: the same functions score
+// every row. The single named exception is the documented stem-collision
+// exclusion in PARENT_FLAG_COLLISIONS, which changes no score.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -59,7 +82,7 @@ export class SnapshotError extends Error {
 }
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries. */
 export const EARLY_ROWS = 160;
@@ -67,7 +90,13 @@ export const EARLY_ROWS = 160;
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
 
-/** The farm ticket every plan and every verdict is quoted at, in dollars. */
+/**
+ * The farm ticket every plan is quoted at, in dollars. The ticket sizes the
+ * plan's steps (how the money is split between the main and second actions)
+ * and the gas they burn; it is NOT an input to the payout, which is the
+ * expected value times DROP_POOL_SHARE / FARMERS (= EV x 1e-5) however large
+ * the ticket is.
+ */
 export const FARM_TICKET_USD = 5_000;
 /** The share of a launch's value assumed to reach farmers as a pool. */
 export const DROP_POOL_SHARE = 0.1;
@@ -162,10 +191,19 @@ export interface ValueFit {
   intercept: number;
   slope: number;
   peers: number;
-  /** Exact leave-one-out error, as a times factor. */
+  /** Exact leave-one-out error (RMSE of the log10 residuals), as a times factor. */
   loo_x: number;
+  /** Exact leave-one-out median absolute error, as a times factor. */
+  loo_mdae_x: number;
   /** Walk-forward error (train earliest 60% by listing date, test the rest), as a times factor. */
   walkforward_x: number;
+  /** Walk-forward median absolute error, as a times factor. */
+  walkforward_mdae_x: number;
+  /** How many peers carry a listing date and so enter the walk-forward split at all. */
+  wf_dated: number;
+  /** Walk-forward train and test sizes. */
+  wf_train: number;
+  wf_test: number;
   /** The flat median-ratio baseline's leave-one-out error, as a times factor. */
   flat_x: number;
   /** The fitted residuals' 25th and 75th percentiles, as times factors on the value. */
@@ -188,13 +226,19 @@ export function fitValue(peers: SnapshotProtocol[]): ValueFit {
   const resid = y.map((v, k) => v - fitted[k]!);
   // Exact leave-one-out through the hat diagonal.
   let looSe = 0;
+  const looResid: number[] = [];
   for (let k = 0; k < n; k++) {
     const x = X[k]!;
     const h = x[0]! * (inv[0]![0]! * x[0]! + inv[0]![1]! * x[1]!) + x[1]! * (inv[1]![0]! * x[0]! + inv[1]![1]! * x[1]!);
     const r = resid[k]! / Math.max(1 - h, 0.001);
+    looResid.push(r);
     looSe += r * r;
   }
   const looRmse = Math.sqrt(looSe / n);
+  const medianAbs = (rs: number[]): number => {
+    const s = rs.map((v) => Math.abs(v)).sort((u, v) => u - v);
+    return s.length % 2 === 1 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2;
+  };
   // Flat baseline: the median mcap/TVL ratio, leave-one-out the same way.
   const logs = peers.map((p) => Math.log10(p.mcap_usd! / p.tvl_usd));
   let flatSe = 0;
@@ -215,7 +259,12 @@ export function fitValue(peers: SnapshotProtocol[]): ValueFit {
     tr.map((p) => Math.log10(p.mcap_usd!)),
   );
   let wfSe = 0;
-  for (const p of te) wfSe += (Math.log10(p.mcap_usd!) - (ta! + tb! * Math.log10(p.tvl_usd))) ** 2;
+  const wfResid: number[] = [];
+  for (const p of te) {
+    const r = Math.log10(p.mcap_usd!) - (ta! + tb! * Math.log10(p.tvl_usd));
+    wfResid.push(r);
+    wfSe += r * r;
+  }
   const wfRmse = Math.sqrt(wfSe / te.length);
   // Residual quantiles, nearest rank.
   const sorted = [...resid].sort((u, v) => u - v);
@@ -225,7 +274,12 @@ export function fitValue(peers: SnapshotProtocol[]): ValueFit {
     slope: round4(b!),
     peers: n,
     loo_x: round2(10 ** looRmse),
+    loo_mdae_x: round2(10 ** medianAbs(looResid)),
     walkforward_x: round2(10 ** wfRmse),
+    walkforward_mdae_x: round2(10 ** medianAbs(wfResid)),
+    wf_dated: dated.length,
+    wf_train: tr.length,
+    wf_test: te.length,
     flat_x: round2(10 ** flatRmse),
     p25_factor: round4(10 ** q(0.25)),
     p75_factor: round4(10 ** q(0.75)),
@@ -237,22 +291,59 @@ export function fittedValue(p: SnapshotProtocol, fit: ValueFit): number {
   return Math.max(1, Math.round(10 ** (fit.intercept + fit.slope * Math.log10(p.tvl_usd))));
 }
 
+/** One calibration band: out-of-fold predicted odds against the rate that came true. */
+export interface CalibrationBand {
+  band: string;
+  n: number;
+  mean_pred: number;
+  obs_rate: number;
+}
+
 /** The fitted odds model and its held-out Brier scores. */
 export interface OddsFit {
   /** [intercept, age_years, log10_chains, ...category dummies in `categories` order]. */
   beta: number[];
   categories: string[];
+  /** How many protocols the fit trains on: token-bearing plus true pre-token. */
+  train_rows: number;
+  /** How many symbol-only protocols were excluded from training as neither class. */
+  excluded_rows: number;
   /** 5-fold cross-validated Brier score. */
   cv_brier: number;
+  /** 5-fold Brier skill score against the base rate (1 - cv_brier / base_brier). */
+  cv_bss: number;
   /** Walk-forward Brier score (train earliest 60% by listing date, test the rest). */
   walkforward_brier: number;
+  /** Walk-forward Brier skill score against the test window's own base rate. */
+  walkforward_bss: number;
+  /** Walk-forward train and test sizes (dated training rows only). */
+  wf_train: number;
+  wf_test: number;
   /** The base-rate Brier score (always predicting the overall token rate). */
   base_brier: number;
   base_rate: number;
+  /** Out-of-fold calibration, ten bands of predicted odds. */
+  calibration: CalibrationBand[];
 }
 
-/** Categories with at least this many protocols get their own odds dummy; the rest pool to zero. */
-const CATEGORY_MIN_COUNT = 20;
+/**
+ * A category gets its own odds dummy when at least this share of the rows in
+ * question carry it; the rest pool to zero. The share (not a fixed count) is
+ * what lets a cross-validation fold or a walk-forward window apply the same
+ * rule as the full fit without borrowing the test rows' counts.
+ */
+const CATEGORY_MIN_SHARE = 0.04;
+
+/** The category dummy set of a row set, under the proportional threshold. */
+function categoriesOf(rows: SnapshotProtocol[]): string[] {
+  const min = Math.max(1, Math.round(rows.length * CATEGORY_MIN_SHARE));
+  const counts = new Map<string, number>();
+  for (const p of rows) counts.set(p.category ?? 'Other', (counts.get(p.category ?? 'Other') ?? 0) + 1);
+  return [...counts.entries()]
+    .filter(([, n]) => n >= min)
+    .map(([c]) => c)
+    .sort();
+}
 
 /** The odds features of one protocol: [1, age in years, log10(chain count), category dummies]. */
 function oddsFeatures(p: SnapshotProtocol, asOf: string, categories: string[]): number[] {
@@ -305,63 +396,102 @@ function brier(beta: number[], X: number[][], y: number[]): number {
   return se / X.length;
 }
 
-/** Fit the launch-odds logistic model on all protocols and validate it twice. */
+/**
+ * The odds training rows: every protocol that settles the question the fit
+ * asks. A protocol is a positive when it records a token (a CoinGecko id) and
+ * a negative when it records no token at all (isPreToken). A protocol that
+ * carries a symbol but no CoinGecko id and no market cap is neither — it
+ * plainly has a token the snapshot cannot price — so it is excluded from
+ * training rather than counted as a negative, which is what radar-2 did.
+ */
+export function oddsTrainRows(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols
+    .filter((p) => p.gecko_id !== null || isPreToken(p))
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+}
+
+const tokenLabel = (p: SnapshotProtocol): number => (p.gecko_id === null ? 0 : 1);
+
+/** Fit the launch-odds logistic model on the training rows and validate it twice, leak-free. */
 export function fitOdds(snapshot: Snapshot): OddsFit {
-  const counts = new Map<string, number>();
-  for (const p of snapshot.protocols) counts.set(p.category ?? 'Other', (counts.get(p.category ?? 'Other') ?? 0) + 1);
-  const categories = [...counts.entries()]
-    .filter(([, n]) => n >= CATEGORY_MIN_COUNT)
-    .map(([c]) => c)
-    .sort();
-  const X = snapshot.protocols.map((p) => oddsFeatures(p, snapshot.as_of, categories));
-  const y = snapshot.protocols.map((p) => (p.gecko_id === null ? 0 : 1));
-  const beta = logitFit(X, y);
+  const rows = oddsTrainRows(snapshot);
+  const y = rows.map(tokenLabel);
+  const categories = categoriesOf(rows);
+  const beta = logitFit(
+    rows.map((p) => oddsFeatures(p, snapshot.as_of, categories)),
+    y,
+  );
   const baseRate = y.reduce((s, v) => s + v, 0) / y.length;
-  const baseBrier = baseRate * (1 - baseRate) ** 2 + (1 - baseRate) * baseRate ** 2;
-  // 5-fold cross-validation, folds by position in the slug-sorted array.
+  const baseBrier = baseRate * (1 - baseRate);
+  // 5-fold cross-validation, folds by position in the slug-sorted training
+  // array. Each fold's category dummy set is defined from that fold's
+  // training rows only, so no test row's category count reaches its own fit.
+  const oof = new Array<number>(rows.length).fill(0);
   let cvSe = 0;
-  let cvN = 0;
   for (let f = 0; f < 5; f++) {
-    const trX: number[][] = [];
-    const trY: number[] = [];
-    const teX: number[][] = [];
-    const teY: number[] = [];
-    for (let i = 0; i < X.length; i++) {
-      if (i % 5 === f) {
-        teX.push(X[i]!);
-        teY.push(y[i]!);
-      } else {
-        trX.push(X[i]!);
-        trY.push(y[i]!);
-      }
+    const trIdx = rows.map((_, i) => i).filter((i) => i % 5 !== f);
+    const teIdx = rows.map((_, i) => i).filter((i) => i % 5 === f);
+    const cats = categoriesOf(trIdx.map((i) => rows[i]!));
+    const b = logitFit(
+      trIdx.map((i) => oddsFeatures(rows[i]!, snapshot.as_of, cats)),
+      trIdx.map((i) => y[i]!),
+    );
+    for (const i of teIdx) {
+      const x = oddsFeatures(rows[i]!, snapshot.as_of, cats);
+      const pr = sigmoid(x.reduce((s, v, j) => s + v * b[j]!, 0));
+      oof[i] = pr;
+      cvSe += (pr - y[i]!) ** 2;
     }
-    const b = logitFit(trX, trY);
-    cvSe += brier(b, teX, teY) * teX.length;
-    cvN += teX.length;
   }
-  // Walk-forward: earliest 60% by listing date train, the rest test.
-  const dated = snapshot.protocols
+  const cvBrier = cvSe / rows.length;
+  // Calibration of the out-of-fold predictions, in ten bands.
+  const calibration: CalibrationBand[] = [];
+  for (let b = 0; b < 10; b++) {
+    const lo = b / 10;
+    const hi = (b + 1) / 10;
+    const idx = rows.map((_, i) => i).filter((i) => oof[i]! >= lo && (b === 9 ? oof[i]! <= hi : oof[i]! < hi));
+    if (idx.length === 0) continue;
+    calibration.push({
+      band: `${lo.toFixed(1)}-${hi.toFixed(1)}`,
+      n: idx.length,
+      mean_pred: round4(idx.reduce((s, i) => s + oof[i]!, 0) / idx.length),
+      obs_rate: round4(idx.reduce((s, i) => s + y[i]!, 0) / idx.length),
+    });
+  }
+  // Walk-forward: earliest 60% of the dated training rows train, the rest
+  // test, with the dummy set defined from the train window only.
+  const dated = rows
     .filter((p) => p.listed_at !== null)
     .sort((u, v) => (u.listed_at! < v.listed_at! ? -1 : u.listed_at! > v.listed_at! ? 1 : u.slug < v.slug ? -1 : 1));
   const cut = Math.floor(dated.length * 0.6);
   const tr = dated.slice(0, cut);
   const te = dated.slice(cut);
+  const wfCats = categoriesOf(tr);
   const wb = logitFit(
-    tr.map((p) => oddsFeatures(p, snapshot.as_of, categories)),
-    tr.map((p) => (p.gecko_id === null ? 0 : 1)),
+    tr.map((p) => oddsFeatures(p, snapshot.as_of, wfCats)),
+    tr.map(tokenLabel),
   );
   const wfBrier = brier(
     wb,
-    te.map((p) => oddsFeatures(p, snapshot.as_of, categories)),
-    te.map((p) => (p.gecko_id === null ? 0 : 1)),
+    te.map((p) => oddsFeatures(p, snapshot.as_of, wfCats)),
+    te.map(tokenLabel),
   );
+  const wfRate = te.reduce((s, p) => s + tokenLabel(p), 0) / te.length;
+  const wfBase = wfRate * (1 - wfRate);
   return {
     beta,
     categories,
-    cv_brier: round4(cvSe / cvN),
+    train_rows: rows.length,
+    excluded_rows: snapshot.protocols.length - rows.length,
+    cv_brier: round4(cvBrier),
+    cv_bss: round4(1 - cvBrier / baseBrier),
     walkforward_brier: round4(wfBrier),
+    walkforward_bss: round4(1 - wfBrier / wfBase),
+    wf_train: tr.length,
+    wf_test: te.length,
     base_brier: round4(baseBrier),
     base_rate: round4(baseRate),
+    calibration,
   };
 }
 
@@ -384,6 +514,73 @@ export function oddsTerms(p: SnapshotProtocol, asOf: string, fit: OddsFit): { la
   const at = fit.categories.indexOf(cat);
   if (at >= 0) terms.push({ label: `Category ${cat} x ${fit.beta[3 + at]!}`, value: fit.beta[3 + at]! });
   return terms;
+}
+
+/** A pre-token protocol whose slug stem matches a token-bearing project's stem. */
+export interface ParentFlagRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  tvl_usd: number;
+  /** The shared first hyphen segment of the slug. */
+  stem: string;
+  /** The symbol-bearing protocol the stem matched. */
+  matched_slug: string;
+  matched_symbol: string;
+  on_watchlist: boolean;
+}
+
+/**
+ * Slugs the stem rule flags but a hand audit showed to be a different project
+ * that happens to share a first slug segment. The rule itself stays
+ * mechanical; this list is the audit trail, and it changes no score.
+ * - nexus-btc: its only stem match is nexus-mutual-insurance (NXM), Nexus
+ *   Mutual, an insurance protocol — a different project from Nexus BTC
+ *   (verified against the snapshot, 2026-12-04). A purely mechanical
+ *   tightening was rejected instead: a minimum stem length would also drop
+ *   the genuine okx-xbtc (stem 'okx', three letters), and a two-segment rule
+ *   would drop binance-bitcoin, gate-sol and the other one-segment families.
+ */
+const PARENT_FLAG_COLLISIONS: ReadonlySet<string> = new Set(['nexus-btc']);
+
+/**
+ * The parent-token flag: a pre-token protocol is flagged when the first
+ * hyphen segment of its slug equals the first hyphen segment of some
+ * symbol-bearing protocol's slug — the mark of a sub-protocol (a bridge, a
+ * staking route, a vault) of a project whose token already exists, so a
+ * separate launch of its own is not the base case. Deterministic: the same
+ * snapshot always flags the same rows.
+ */
+export function parentFlagged(snapshot: Snapshot): ParentFlagRow[] {
+  const byStem = new Map<string, SnapshotProtocol>();
+  for (const p of snapshot.protocols) {
+    if (p.symbol === null) continue;
+    const stem = p.slug.split('-')[0]!;
+    if (!byStem.has(stem)) byStem.set(stem, p);
+  }
+  return snapshot.protocols
+    .filter((p) => isPreToken(p) && !PARENT_FLAG_COLLISIONS.has(p.slug))
+    .filter((p) => byStem.has(p.slug.split('-')[0]!))
+    .map((p) => {
+      const stem = p.slug.split('-')[0]!;
+      const match = byStem.get(stem)!;
+      return {
+        slug: p.slug,
+        name: p.name,
+        category: p.category,
+        tvl_usd: p.tvl_usd,
+        stem,
+        matched_slug: match.slug,
+        matched_symbol: match.symbol!,
+        on_watchlist: snapshot.watchlist.includes(p.slug),
+      };
+    })
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
+}
+
+/** The note a flagged board row carries (only watchlist rows can be both). */
+function parentNote(flag: ParentFlagRow): string {
+  return `Parent token already exists: this slug's stem matches ${flag.matched_slug} [${flag.matched_symbol}], so the radar treats a separate launch as unlikely; it is on the board only because the watchlist carries it.`;
 }
 
 /** A farm step: the action, what it costs, and how long it takes. */
@@ -533,8 +730,9 @@ export function stepText(step: FarmStep): string {
 /**
  * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is
  * derived from the protocol's own record (category, chains, TVL, age), never from a
- * hand-written list of names. The ticket is $5,000 throughout; how it is split between
- * the main and second actions follows the protocol's TVL tier.
+ * hand-written list of names. The $5,000 ticket is the plan's size: how it is split
+ * between the main and second actions follows the protocol's TVL tier, and the steps'
+ * gas follows its chains. The ticket does not enter the payout (see farmEconomics).
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -599,7 +797,13 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   return steps;
 }
 
-/** The farm economics of one row at the stated ticket, from its steps and its expected value. */
+/**
+ * The farm economics of one row, from its steps and its expected value. The
+ * payout is the expected value times the pool share per farmer
+ * (DROP_POOL_SHARE / FARMERS = 1e-5); the ticket appears only in the steps,
+ * whose gas the fees come from, so a bigger or smaller ticket would change
+ * the fees and hours, never the payout.
+ */
 export function farmEconomics(p: SnapshotProtocol, age: number | null, expectedValueUsd: number): FarmEconomics {
   const steps = farmSteps(p, age);
   const hold = holdDaysFor(age);
@@ -634,6 +838,8 @@ export interface BoardRow {
   age_days: number | null;
   token_status: 'pre-token';
   on_watchlist: boolean;
+  /** Set when the parent-token flag matches this row (watchlist rows only; see parentFlagged). */
+  parent_token_note: string | null;
   value_at_launch_usd: number;
   launch_odds: number;
   implied_value_usd: number;
@@ -661,6 +867,7 @@ export interface RadarRow {
   change_7d: number | null;
   age_days: number | null;
   on_watchlist: boolean;
+  parent_token_note: string | null;
   value_at_launch_usd: number;
   launch_odds: number;
   implied_value_usd: number;
@@ -683,6 +890,14 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** One token-bearing peer of the value fit, for the detail view's hand-check. */
+export interface PeerRow {
+  slug: string;
+  name: string;
+  tvl_usd: number;
+  mcap_usd: number;
+}
+
 /** The classification counts the dashboard's integrity strip shows. */
 export interface IntegrityCounts {
   total: number;
@@ -695,6 +910,8 @@ export interface IntegrityCounts {
   board: number;
   early: number;
   live: number;
+  /** Pre-token rows set aside by the parent-token flag. */
+  parent_flagged: number;
 }
 
 /** Everything the dashboard needs: the board, the live set, the fits and the checks. */
@@ -713,6 +930,10 @@ export interface RadarData {
   checksum: string;
   rows: RadarRow[];
   live: LiveRow[];
+  /** The parent-token flagged class, set aside from the ranking (see parentFlagged). */
+  parent_flagged: ParentFlagRow[];
+  /** The value fit's peers, with the market caps the fit was trained on. */
+  peers: PeerRow[];
 }
 
 /** The snapshot's protocol by slug. */
@@ -734,6 +955,7 @@ export function boardChecksum(rows: BoardRow[]): string {
 /** The protocols the board ranks, strongest expected value first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, valueFit: ValueFit, oddsFit: OddsFit): BoardRow[] {
   const index = bySlug(snapshot.protocols);
+  const flags = new Map(parentFlagged(snapshot).map((f) => [f.slug, f]));
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
   // board's coverage is the gate's row and is never gambled on a missing record).
@@ -742,8 +964,10 @@ export function buildBoard(snapshot: Snapshot, valueFit: ValueFit, oddsFit: Odds
     if (p !== undefined) chosen.set(slug, p);
   }
   // The early radar: pre-token protocols below the watchlist floor, by expected value, capped.
-  // Never a replacement for a watchlist row: a chosen protocol stays chosen.
-  const rankable = snapshot.protocols.filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd);
+  // Never a replacement for a watchlist row: a chosen protocol stays chosen. A parent-flagged
+  // protocol is never an early row: it belongs to the flagged class, not the ranking — the one
+  // flagged row the board can carry is a watchlist row, which the coverage rule protects.
+  const rankable = snapshot.protocols.filter((p) => !chosen.has(p.slug) && !flags.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd);
   const scored = rankable.map((p) => {
     const value = fittedValue(p, valueFit);
     // The odds are rounded to the four decimals the board carries before the expected
@@ -783,6 +1007,7 @@ export function buildBoard(snapshot: Snapshot, valueFit: ValueFit, oddsFit: Odds
     age_days: s.age,
     token_status: 'pre-token',
     on_watchlist: snapshot.watchlist.includes(s.p.slug),
+    parent_token_note: flags.has(s.p.slug) ? parentNote(flags.get(s.p.slug)!) : null,
     value_at_launch_usd: s.value,
     launch_odds: round4(s.odds),
     implied_value_usd: s.ev,
@@ -829,6 +1054,7 @@ export function radarRow(row: BoardRow): RadarRow {
     change_7d: row.change_7d,
     age_days: row.age_days,
     on_watchlist: row.on_watchlist,
+    parent_token_note: row.parent_token_note,
     value_at_launch_usd: row.value_at_launch_usd,
     launch_odds: row.launch_odds,
     implied_value_usd: row.implied_value_usd,
@@ -848,6 +1074,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const oddsFit = fitOdds(snapshot);
   const board = buildBoard(snapshot, valueFit, oddsFit);
   const live = liveRows(snapshot);
+  const flagged = parentFlagged(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const counts: IntegrityCounts = {
     total: snapshot.protocols.length,
@@ -859,6 +1086,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     board: board.length,
     early,
     live: live.length,
+    parent_flagged: flagged.length,
   };
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -875,6 +1103,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     checksum: boardChecksum(board),
     rows: board.map(radarRow),
     live,
+    parent_flagged: flagged,
+    peers: peers
+      .map((p) => ({ slug: p.slug, name: p.name, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd! }))
+      .sort((a, b) => (a.slug < b.slug ? -1 : 1)),
   };
   return { board, radar };
 }
