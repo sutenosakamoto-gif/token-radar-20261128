@@ -1,18 +1,15 @@
-// Token Radar, radar-3: a program that reads the sealed snapshot and writes the ranked
-// board, the dashboard's data, the dashboard and its screenshots, and the dossier.
+// Token Launch Radar — the entrypoint (Node 22, standard library only).
 //
+// Reads the sealed snapshot (/input/snapshot.json, or --input <file|dir>),
+// fits the model in lib/model.ts, writes the ranked board to
+// /output/board.json, writes the dashboard's data to /output/data.js, copies
+// this repository's dashboard/ and screenshots/ into /output, and writes
+// /output/dossier.json with the vendored make.fun library — the same bytes
+// the scorer rebuilds and compares. The program is deterministic: two runs
+// on the same snapshot write the same bytes.
+//
+// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
-//
-// The model lives in lib/model.ts: it fits a value-at-launch power law and a launch-odds
-// logistic model on the snapshot's own peer record, ranks by expected value, and gives
-// every row a farm plan with a verdict and net dollars per hour. The dashboard is a
-// static page (dashboard/index.html, app.css, app.js) that reads /output/data.js; the
-// screenshots in screenshots/ are taken from that page and copied to /output with it.
-// Last, /output/dossier.json is written with the vendored make.fun library, which is
-// the same file the scorer runs, so what is written here is what the gate compares.
-//
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output, and
-// --input names the snapshot file (or the directory that holds it).
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,12 +19,13 @@ import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 
-/** The scorer's own caps (reference/gate.json): the text cap shapes the bytes, the rest refuse. */
+/** The scorer's own caps: the text cap shapes the dossier's bytes, the rest only refuse. */
 const TEXT_MAX_BYTES = 65_536;
 const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
+const DASHBOARD_CAPS = { max_files: 400, max_bytes: 4_194_304 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 
-/** --name <value> out of the arguments, or the fallback. */
+/** --name <value> or --name=<value> out of the arguments, or the fallback. */
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(`--${name}`);
   if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
@@ -84,13 +82,12 @@ for (const name of shots) {
 }
 
 // The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+writeFileSync(
+  join(out, 'dossier.json'),
+  buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: DASHBOARD_CAPS }),
+);
 
-const top = board.slice(0, 3).map((r) => `#${r.rank} ${r.slug} $${r.implied_value_usd.toLocaleString('en-US')}`).join(', ');
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: value fit log10(mcap) = ${radar.value_fit.intercept} + ${radar.value_fit.slope} x log10(tvl) on ${radar.value_fit.peers} peers; leave-one-out x${radar.value_fit.loo_x}, walk-forward x${radar.value_fit.walkforward_x}, flat baseline x${radar.value_fit.flat_x}\n` +
-    `token radar: odds fit on ${radar.odds_fit.train_rows} rows (${radar.odds_fit.excluded_rows} symbol-only excluded): Brier 5-fold ${radar.odds_fit.cv_brier} (skill ${radar.odds_fit.cv_bss}), walk-forward ${radar.odds_fit.walkforward_brier} (skill ${radar.odds_fit.walkforward_bss}), base rate ${radar.odds_fit.base_brier}; ${radar.counts.parent_flagged} parent-flagged set aside\n` +
-    `token radar: top rows: ${top}\n` +
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside, ${radar.flagged_size} in the parent-token class)\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
